@@ -11,6 +11,7 @@
 #include <rte_lcore.h>
 #include <rte_mbuf.h>
 #include <arpa/inet.h>
+#include <protocol.h>
 
 #define RX_RING_SIZE 1024
 #define TX_RING_SIZE 1024
@@ -19,6 +20,7 @@
 #define MBUF_CACHE_SIZE 250
 #define BURST_SIZE 32
 
+#define SOCKET_PATH "/tmp/dpdk-firewall.sock"
 /* basicfwd.c: Basic DPDK skeleton forwarding example. */
 
 /*
@@ -28,13 +30,65 @@
 
 /* Main functional part of port initialization. 8< */
 
+static inline int create_socket()
+{
+	int fd;
+	struct sockaddr_un addr;
+
+	fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+	if (fd == -1) return -1;
+
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, FW_SOCKET_PATH,
+            sizeof(addr.sun_path) - 1);
+	
+	unlink(SOCKET_PATH);
+
+	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == -1)
+	{
+		perror("bind");
+		close(fd);
+		return -1;
+	}
+
+	if (listen(fd, 1) == -1)
+	{
+		perror("listen");
+		close(fd);
+		unlink(SOCKET_PATH);
+		return -1;
+	}
+
+	return fd;
+}
+
+static inline int add_connection()
+{
+	int server_fd = create_socket();
+
+	if (server_fd < 0) return -1;
+
+	int client_fd = accept(server_fd, NULL, NULL);
+
+	if (client_fd < 0) 
+	{
+		perror("accept");
+		close(server_fd);
+		return -1;
+	}
+
+	return client_fd;
+}
+
 struct Rule
 {
 	uint32_t src_ip, dst_ip, src_mask, dst_mask;
 	uint16_t src_port, dst_port;
 	uint8_t protocol;
-	uint8_t  used;       /* 1 = правило активно */
+	uint8_t used;       /* 1 = правило активно */
     uint64_t hits;       /* число срабатываний */
+	int count, capacity; /*count - сколько действительных правил, capacity - сколько всего можно использовать*/
 };
 
 static inline int
@@ -53,6 +107,7 @@ rule_matches(const struct Rule *r,
 static inline void
 rule_init(struct Rule *r)
 {
+	/* добавить реализацию создания нескольких правил */
 	memset(r, 0, sizeof(*r));
 	inet_pton(AF_INET, "10.0.0.5", &r->src_ip);
 	inet_pton(AF_INET, "255.255.255.255", &r->src_mask);
@@ -61,33 +116,32 @@ rule_init(struct Rule *r)
 	r->protocol = IPPROTO_UDP; r->used = 1; r->hits = 0;
 }
 
-struct Rule rule;
+struct Rule *rules;
 
 static inline int
 fw_should_drop(struct rte_mbuf *m)
 {
-	if (m->data_len < sizeof(struct rte_ether_hdr))
-		return 0;
+	if (m->data_len < sizeof(struct rte_ether_hdr)) return 0;
+
 	struct rte_ether_hdr *eth = rte_pktmbuf_mtod(m, struct rte_ether_hdr *);
-	if (eth->ether_type != rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4))
-		return 0;                                  /* ARP, IPv6 и прочее пропускаем */
 
-	if (m->data_len < sizeof(*eth) + sizeof(struct rte_ipv4_hdr))
-		return 0;
+	if (eth->ether_type != rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) return 0; /* ARP, IPv6 и прочее пропускаем */
+
+	if (m->data_len < sizeof(*eth) + sizeof(struct rte_ipv4_hdr)) return 0;
+
 	struct rte_ipv4_hdr *ip = (struct rte_ipv4_hdr *)(eth + 1);
-
 	uint16_t sport = 0, dport = 0;
-	if (ip->next_proto_id == IPPROTO_UDP) {
+	if (ip->next_proto_id == IPPROTO_UDP) 
+	{
 		size_t ihl = rte_ipv4_hdr_len(ip);
-		if (ihl < sizeof(struct rte_ipv4_hdr) ||
-		    m->data_len < sizeof(*eth) + ihl + sizeof(struct rte_udp_hdr))
-			return 0;
+		if (ihl < sizeof(struct rte_ipv4_hdr) || m->data_len < sizeof(*eth) + ihl + sizeof(struct rte_udp_hdr)) return 0;
 		struct rte_udp_hdr *udp = (struct rte_udp_hdr *)((uint8_t *)ip + ihl);
-		sport = udp->src_port;                     /* уже в сетевом порядке */
+		sport = udp->src_port;                 
 		dport = udp->dst_port;
 	}
 
-	if (rule_matches(&rule, ip->src_addr, ip->dst_addr, sport, dport, ip->next_proto_id)) {
+	if (rule_matches(&rule, ip->src_addr, ip->dst_addr, sport, dport, ip->next_proto_id)) 
+	{
 		rule.hits++;
 		return 1;
 	}
@@ -292,7 +346,7 @@ main(int argc, char *argv[])
 	if (rte_lcore_count() > 1)
 		printf("\nWARNING: Too many lcores enabled. Only 1 used.\n");
 
-	printf("Init a rule\n");
+	printf("Init a rules\n");
 	rule_init(&rule);
 
 	/* Call lcore_main on the main core only. Called on single lcore. 8< */
