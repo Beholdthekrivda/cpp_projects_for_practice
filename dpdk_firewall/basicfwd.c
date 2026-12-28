@@ -11,6 +11,7 @@
 #include <rte_lcore.h>
 #include <rte_mbuf.h>
 #include <arpa/inet.h>
+#include <bsd/inet.h>
 
 #define RX_RING_SIZE 1024
 #define TX_RING_SIZE 1024
@@ -50,15 +51,48 @@ rule_matches(const struct Rule *r,
     return 1;
 }
 
-static inline void
-rule_init(struct Rule *r)
+static inline int
+rule_init(struct Rule *r, int argc, char *argv[])
 {
 	memset(r, 0, sizeof(*r));
-	inet_pton(AF_INET, "10.0.0.5", &r->src_ip);
-	inet_pton(AF_INET, "255.255.255.255", &r->src_mask);
-	r->dst_mask = 0;
-	r->dst_port = rte_cpu_to_be_16(9000);
-	r->protocol = IPPROTO_UDP; r->used = 1; r->hits = 0;
+	for (int i = 0; i < argc - 1; i++)
+	{
+		if (strcmp(argv[i], "--ipsrc") == 0) 
+		{
+			if (!inet_pton(AF_INET, argv[i + 1], &r->src_ip))
+			{
+				if (inet_net_pton(AF_INET, argv[i + 1], &r->src_ip, sizeof(r->src_ip)) == -1) 
+				{
+					printf("Invalid IP (src)\n"); return 1;
+				}
+			}
+		}
+		if (strcmp(argv[i], "--ipdst") == 0) 
+		{
+			if (!inet_pton(AF_INET, argv[i + 1], &r->dst_ip))
+			{
+				if (inet_net_pton(AF_INET, argv[i + 1], &r->dst_ip, sizeof(r->dst_ip)) == -1) 
+				{
+					printf("Invalid IP (dst)\n"); return 1;
+				}
+			}
+		}
+		if (strcmp(argv[i], "--masksrc") == 0) inet_pton(AF_INET, argv[i + 1], &r->src_mask);
+		if (strcmp(argv[i], "--maskdst") == 0) inet_pton(AF_INET, argv[i + 1], &r->dst_mask);
+		if (strcmp(argv[i], "--portsrc") == 0) r->src_port = rte_cpu_to_be_16(atoi(argv[i + 1]));
+		if (strcmp(argv[i], "--portdst") == 0) r->dst_port = rte_cpu_to_be_16(atoi(argv[i + 1]));
+		if (strcmp(argv[i], "--proto") == 0)
+		{
+			if (strcmp(argv[i + 1], "UDP") == 0) r->protocol = IPPROTO_UDP;
+			else 
+			{
+				printf("Invalid protocol\n");
+				return 1;
+			}
+		}
+	}
+	r->used = 1; r->hits = 0;
+	return 0;
 }
 
 struct Rule rule;
@@ -293,8 +327,11 @@ main(int argc, char *argv[])
 		printf("\nWARNING: Too many lcores enabled. Only 1 used.\n");
 
 	printf("Init a rule\n");
-	rule_init(&rule);
-
+	if (rule_init(&rule, argc, argv)) 
+	{
+		rte_eal_cleanup(); return 0;
+	};
+	
 	/* Call lcore_main on the main core only. Called on single lcore. 8< */
 	lcore_main();
 	/* >8 End of called on single lcore. */
